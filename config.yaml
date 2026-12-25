@@ -24,7 +24,7 @@ vad:                     # Finds speech and pauses
   threshold: 0.5         # Raise to 0.6-0.7 if background noise triggers it
   min_speech_ms: 100     # Shorter sounds are ignored
   pause_ms: 400          # After this pause, everything said so far is read again (second pass)
-  max_sentence_sec: 15   # After this, the next short pause ends the sentence
+  split_after_sec: 15    # Longer speech is split at the end of a sentence
 
 live:                    # Draft text shown while the person is still speaking
   interval_ms: 500       # How often the draft refreshes
@@ -33,8 +33,8 @@ live:                    # Draft text shown while the person is still speaking
 
 defaults:                # Each client can override these when it connects
   language: auto         # zh, en, ja ... Setting it is more reliable than auto
-  end_silence_ms: 1500   # This pause makes the text final. Shorter pauses keep the context,
-                         # which the model needs. With push-to-talk, use 10000 and send stop
+  end_silence_ms: 10000  # Without "stop", this pause makes the text final. Shorter pauses
+                         # keep the sentence open, so people can stop to think
   punctuation: true      # false removes the punctuation the model writes
   smoothing: true        # Remove fillers, stutters and repeats
   number_format: false   # "twenty five dollars" -> "$25" (needs language zh or en)

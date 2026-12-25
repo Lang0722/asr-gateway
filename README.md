@@ -29,18 +29,20 @@ another machine, forward the port first, then open http://localhost:9000 on your
 
     ssh -L 9000:localhost:9000 user@server
 
-## How a sentence is read
+## How it works
 
-1. **Live.** While someone speaks, all audio of the current sentence is sent again about every
+It behaves like the dictation in Claude Code: hold a button, speak, see live text, release, and get
+the whole text.
+
+1. **Live.** While someone speaks, all audio of the current sentences is sent again about every
    0.5 s. More audio means more context, so the model corrects its earlier guesses.
-2. **Short pause (0.4 s).** The complete audio so far is read: the second pass. The text is marked
-   `settled`, but the sentence stays open. Cutting here would leave the model small pieces without
-   context, and it gets those wrong.
-3. **Long pause (1.5 s) or stop.** That text becomes `final`. If something was said after the last
-   pause, the complete audio is read once more first.
-
-After 15 s, the next short pause ends the sentence. Without any pause it is cut at a quiet moment
-before 25 s, because vLLM itself splits audio longer than 30 s.
+2. **Pause.** After 0.4 s of silence, everything said so far is read once more (the second pass).
+   Often this is already the final text when the button is released.
+3. **Thinking pauses.** The model writes a full stop at every long pause, also in the middle of a
+   sentence. So the middle of each pause is removed before the model hears it.
+4. **Long speech.** After 15 s the audio is split, but only where the model still ends a sentence
+   after it heard what follows. No sentence is broken. At 28 s it is split at the longest pause.
+5. **Stop.** If something was said since the last pause, the audio is read once more. Then it is final.
 
 ## Features
 
@@ -53,15 +55,19 @@ before 25 s, because vLLM itself splits audio longer than 30 s.
 | Smoothing with an LLM | `smoothing_llm` | Also removes false starts, such as "Wednesday, no, Thursday" |
 | Number format | `number_format` | "twenty five dollars" becomes "$25" (Chinese and English) |
 | Hotwords | `hotwords` | Sent to the model as context. This helps but does not guarantee a match |
-| Pause until final | `end_silence_ms` | 1500 for an open microphone, 10000 for push-to-talk |
-
-**Push-to-talk:** set `end_silence_ms` to 10000 and send `stop` when the button is released. The
-person can pause to think, the model keeps the full context, and the final comes right after release.
+| Pause until final | `end_silence_ms` | Without `stop`, this much silence makes the text final |
 
 The LLM may only delete words. If it adds a word or drops a "not", its answer is ignored.
 Every final event also has `raw_text`, the model's text before any clean-up.
 
 ## Use it from Go
+
+    rec := asr.Start("ws://gateway:9000/ws", asr.Options{Language: "zh"})
+    go func() {
+        for u := range rec.Updates() { show(u.Final, u.Live) }   // the whole text so far
+    }()
+    for pcm := range microphone { rec.Write(pcm) }
+    text, err := rec.Stop(ctx)
 
 See `go-client/README.md` and `go-client/cmd/example/main.go`.
 
@@ -113,8 +119,8 @@ balancer works. The GPU is usually full before the gateway is, so measure it:
 
     cd go-client && go run ./cmd/loadtest -url ws://gateway:9000/ws -wav speech.wav -n 100
 
-Raise `-n` until "complete text after last word" is too slow for you. That number is your limit.
-0.4 s of it is the pause itself. If the GPU is the limit, raise
+Raise `-n` until "whole text after stop" is too slow for you. That number is your limit. Use a
+recording that ends right after the last word. If the GPU is the limit, raise
 `live.interval_ms` or lower `live.max_parallel` first. Final text has its own request slots.
 
 **Docker.**
@@ -156,8 +162,8 @@ Do not expose `/metrics` to the public. Turn `web_page` off.
 | vLLM is down for up to about 7 s | Nothing is lost. The text arrives late |
 | vLLM is down for longer | Connections stay open. The last live text becomes the final (`source: live`), and the client gets a warning. Words spoken after that are lost |
 | Too many people | New connections get 503. Open ones are not affected |
-| Gateway restarts | New connections go elsewhere. Open ones finish their sentence, then get `restarting` |
-| A worker crashes | Its connections break and it restarts within a few seconds. Other workers continue |
+| Gateway restarts | Open connections get `drain_sec` to finish, then `restarting`. The Go client connects again and loses nothing |
+| A worker crashes | It restarts within a few seconds. The Go client connects again and sends the audio that has no final text yet |
 
 Spoken text is never written to the log.
 
@@ -165,8 +171,6 @@ Spoken text is never written to the log.
 
 | Problem | Change |
 |---|---|
-| Sentences are split while people think | Raise `end_silence_ms` |
-| The final comes too late | Lower `end_silence_ms`, or show `settled` text, or send `stop` |
 | Noise is transcribed | Raise `threshold` to 0.6-0.7 |
 | GPU is overloaded | Raise `interval_ms`, lower `max_parallel` |
 | Wrong language at the start | Set `language` instead of `auto` |

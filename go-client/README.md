@@ -2,27 +2,37 @@
 
     go get github.com/Lang0722/asr-gateway/go-client
 
-Then import it:
+It needs Go 1.26, because of the WebSocket library (`github.com/coder/websocket`).
+
+One `Recording` is one press of the microphone button:
 
     import asr "github.com/Lang0722/asr-gateway/go-client"
 
-It needs Go 1.26, because of the WebSocket library (`github.com/coder/websocket`).
+    rec := asr.Start("ws://gateway:9000/ws", asr.Options{Language: "zh", Token: token})
+    defer rec.Cancel()
 
-## Rules
+    go func() {
+        for u := range rec.Updates() {
+            show(u.Final, u.Live)      // the whole text so far. Show Live dimmed
+        }
+    }()
+    for pcm := range microphone {      // 16 kHz, mono, 16-bit, blocks of any size
+        rec.Write(pcm)
+    }
+    text, err := rec.Stop(ctx)         // the whole text
 
-- Open one `Stream` for each speaker. Thousands can run in one process.
-- Always read `Events()` until it closes, then check `Err()`. If nobody reads, the gateway drops the stream.
-- Show `event.Text`. Each event replaces the text of its `Sentence`. An empty `Final` means it was only noise.
-- Match events by `Sentence`. A `Polished` event replaces the `Final` with the same number.
-- Use `DialRetry` with a deadline. It handles a full or restarting gateway.
-- When a stream breaks, `Retryable(stream.Err())` tells you whether to open a new one. Sentence
-  numbers then start at 1 again, and audio that was on its way is lost.
-- Push-to-talk: set `EndSilenceMS: 10000`, open a stream when the button goes down, and call `Finish` when it is released.
-- When the user is muted, keep sending silence, or the stream closes after 60 s without audio.
+- `Start` returns at once and connects in the background. Start writing audio immediately, so the
+  first words are not lost.
+- `Write` never waits for the network.
+- Each `Update` replaces the last one. A slow reader only skips updates.
+- `Stop` returns the text it has even when `err` is set. Then some words may be missing.
+- `Cancel` drops the recording. Calling it after `Stop` does nothing.
+- If the connection breaks or the gateway restarts, the client connects again and sends the audio
+  that has no final text yet. It gives up after 30 s without progress.
 
 See `cmd/example` for a complete program.
 
 ## Tools
 
     go run ./cmd/simvllm                               # pretends to be vLLM, needs no GPU
-    go run ./cmd/loadtest -wav speech.wav -n 200       # many people speaking at once
+    go run ./cmd/loadtest -wav speech.wav -n 200       # many people dictating at once

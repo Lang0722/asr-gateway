@@ -25,6 +25,24 @@ def key(token):
     return re.sub(r"[^\w]", "", token).lower()
 
 
+def end_of_sentence(text, beginning):
+    """Checks whether `beginning` is where a sentence ends inside `text`.
+
+    `text` was made from more audio, so the model knew how the speech went on. If it
+    still ends a sentence there, that is real. Returns both halves of `text`, or None.
+    """
+    whole, part = tokens(text), [k for k in map(key, tokens(beginning)) if k][-4:]
+    keys = [key(t) for t in whole]
+    expected = len(tokens(beginning))
+    places = [i for i in range(len(part), len(whole)) if keys[i - len(part):i] == part]
+    if not part or not places:
+        return None
+    place = min(places, key=lambda i: abs(i - expected))
+    if abs(place - expected) > 3 or not re.search(r"[.!?\u3002\uff01\uff1f]", whole[place - 1]):
+        return None
+    return "".join(whole[:place]), "".join(whole[place:])
+
+
 class LiveText:
     AGREE = 3      # This many results in a row must agree
 

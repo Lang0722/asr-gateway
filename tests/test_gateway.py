@@ -11,14 +11,15 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from gateway.asr_client import ASRClient, ASRError, clean
-from gateway.live_text import LiveText, tokens
+from gateway.live_text import LiveText, end_of_sentence, tokens
 from gateway.number_format import format_numbers, strip_punctuation
 from gateway.session import Session
 from gateway.smoothing import LLMPolish, only_deletes, smooth
 from gateway.vad import FRAME, SentenceSplitter
 
 ROOT = Path(__file__).resolve().parent.parent
-VAD = dict(threshold=0.5, min_speech_ms=100, pause_ms=400, max_sentence_sec=15)
+VAD = dict(threshold=0.5, min_speech_ms=100, pause_ms=400)
+SESSION_VAD = dict(VAD, split_after_sec=3)
 OPTIONS = dict(language="en", punctuation=True, smoothing=True, number_format=False,
                hotwords=[], end_silence_ms=1500)
 LIVE = dict(interval_ms=0, min_audio_ms=300, max_parallel=4)
@@ -42,7 +43,7 @@ def audio(*parts):
 
 
 def split(sound, step=1600, **options):
-    s = SentenceSplitter(**{**VAD, **options}, probability=loud)
+    s = SentenceSplitter(**{**VAD, "end_silence_ms": 1500, **options}, probability=loud)
     events = []
     for i in range(0, len(sound), step):
         events += s.feed(sound[i:i + step])
@@ -53,12 +54,12 @@ def kinds(events):
     return [e[0] for e in events]
 
 
-def test_short_pause_keeps_the_sentence_open():
-    events = split(audio(("silence", 20), ("speech", 30), ("silence", 20), ("speech", 30), ("silence", 60)))
+def test_pause_keeps_the_sentence_open_and_is_shortened():
+    events = split(audio(("silence", 20), ("speech", 30), ("silence", 40), ("speech", 30), ("silence", 60)))
     assert kinds(events) == ["start", "pause", "pause", "end"]
     end = events[-1][1]
-    assert end["start_ms"] == 10 * 32 and end["end_ms"] == (100 + 6) * 32
-    assert len(end["audio"]) == (10 + 30 + 20 + 30 + 6) * FRAME
+    assert end["start_ms"] == 10 * 32 and end["end_ms"] == (120 + 6) * 32       # Stream time
+    assert len(end["audio"]) == (10 + 30 + (9 + 5) + 30 + 6) * FRAME            # Short pause
 
 
 def test_long_pause_ends_the_sentence():
@@ -73,19 +74,6 @@ def test_clicks_are_ignored_but_stop_keeps_a_short_word():
     assert kinds(split(audio(("silence", 10), ("speech", 4)))) == ["start", "end"]
 
 
-def test_long_silence_inside_a_sentence_is_shortened():
-    events = split(audio(("speech", 30), ("silence", 200), ("speech", 30)), end_silence_ms=10000)
-    end = events[-1][1]
-    assert kinds(events) == ["start", "pause", "end"]
-    assert len(end["audio"]) == (30 + 31 + 10 + 30) * FRAME      # 1 s, then the newest 0.3 s
-    assert end["end_ms"] == 260 * 32
-
-
-def test_long_sentence_ends_at_the_next_short_pause():
-    events = split(audio(("speech", 500), ("silence", 10), ("speech", 30), ("silence", 60)))
-    assert kinds(events) == ["start", "end", "start", "pause", "end"]
-
-
 def test_forced_cut_loses_no_audio_and_avoids_words():
     sound = np.full(2000 * FRAME, 9000, np.int16)
     sound[700 * FRAME:703 * FRAME] = 50                          # A tiny gap between two words
@@ -93,6 +81,22 @@ def test_forced_cut_loses_no_audio_and_avoids_words():
     assert np.array_equal(np.concatenate([e["audio"] for e in ends]), sound)
     assert ends[0]["end_ms"] in (701 * 32, 702 * 32, 703 * 32)
     assert all(a["end_ms"] == b["start_ms"] for a, b in zip(ends, ends[1:]))
+
+
+def test_forced_cut_prefers_the_longest_pause():
+    ends = [e[1] for e in split(audio(("speech", 600), ("silence", 30), ("speech", 100), ("silence", 12),
+                                      ("speech", 300))) if e[0] == "end"]
+    assert 600 * 32 < ends[0]["end_ms"] < 630 * 32
+
+
+def test_times_are_right_after_shortened_pauses():
+    s = SentenceSplitter(**VAD, probability=loud)
+    s.feed(audio(("speech", 50), ("silence", 100), ("speech", 50), ("silence", 100), ("speech", 50)))
+    first, second = (frame for frame, _ in s.cuts)
+    assert s.cut(second)["end_ms"] == pytest.approx(300 * 32, abs=100 * 32)
+    s.feed(audio(("speech", 10)))
+    end = s.flush()[-1][1]
+    assert end["end_ms"] == 360 * 32 and end["start_ms"] > 200 * 32
 
 
 def test_no_audio_is_lost_or_doubled_with_random_speech():
@@ -106,6 +110,15 @@ def test_no_audio_is_lost_or_doubled_with_random_speech():
         lost = set(np.flatnonzero(flags) + 1) - set(heard)
         runs = np.split(sorted(lost), np.flatnonzero(np.diff(sorted(lost)) > 1) + 1) if lost else []
         assert all(len(r) < 3 for r in runs)                     # Only clicks may be missing
+
+
+def test_split_only_where_the_model_ends_a_sentence():
+    text = "Please add a delay, and stop the old one. Also check the errors now"
+    assert end_of_sentence(text, "Please add a delay.") is None              # Only a comma there
+    assert end_of_sentence(text, "Please add a delay and stop the old one.") == (
+        "Please add a delay, and stop the old one. ", "Also check the errors now")
+    assert end_of_sentence(text, "Something else entirely.") is None
+    assert end_of_sentence("好的。好的。然后运行测试", "好的好的。") == ("好的。好的。", "然后运行测试")
 
 
 def test_live_text_follows_the_model():
@@ -253,7 +266,7 @@ def run_session(asr, sound, polish=None, **options):
 
         async def send(e):
             events.append(json.loads(json.dumps(e)))
-        s = Session(asr, {**OPTIONS, **options}, VAD, LIVE, asyncio.Semaphore(4),
+        s = Session(asr, {**OPTIONS, **options}, SESSION_VAD, LIVE, asyncio.Semaphore(4),
                     asyncio.Semaphore(4), send, polish)
         s.splitter.prob = loud
         for i in range(0, len(sound), 1600):
@@ -290,7 +303,7 @@ def test_session_full_flow():
 
 def test_silence_costs_no_requests():
     asr = FakeASR()
-    run_session(asr, audio(("speech", 40), ("silence", 300)), end_silence_ms=9000)
+    run_session(asr, audio(("speech", 40), ("silence", 300)), end_silence_ms=30000)
     assert len(asr.calls) == len({size for _, size in asr.calls})      # Never the same audio twice
 
 
@@ -312,6 +325,32 @@ def test_slow_model_still_shows_live_text():
     events = run_session(FakeASR(delay=0.12), sound)
     assert len(of(events, "partial")) >= 4
     assert of(events, "final")[0]["text"].endswith("w15.")
+
+
+class Speaker(FakeASR):
+    """Says w0 w1 w2 ... and ends a sentence after every 5th word, never at the end of the audio."""
+
+    async def transcribe(self, samples, language, hotwords, final=False):
+        await asyncio.sleep(self.delay)
+        ids = sorted({int(x) for x in samples if x})
+        self.calls.append((final, len(samples)))
+        words = [f"w{i}" + ("." if i % 5 == 4 else "") for i in ids]
+        return " ".join(words).rstrip(".") + "."
+
+
+def test_long_speech_is_split_without_losing_or_repeating_words():
+    parts = [np.concatenate([np.full(20 * FRAME, i, np.int16), np.zeros(10 * FRAME, np.int16)])
+             for i in range(1, 60)]
+    events = run_session(Speaker(), np.concatenate(parts))
+    finals = [e["text"].split() for e in of(events, "final")]
+    assert len(finals) > 3 and sum(finals, []) == [w for f in finals for w in f]
+    assert [w.strip(".") for f in finals for w in f] == [f"w{i}" for i in range(1, 60)]
+    assert all(int(f[-1].strip("w.")) % 5 == 4 for f in finals[:-1])         # Real sentence ends
+    # On screen, the words after the split stay visible.
+    order = [e for e in events if e["type"] in ("final", "partial")]
+    for a, b in zip(order, order[1:]):
+        if a["type"] == "final" and a is not order[-1]:
+            assert b["type"] == "partial" and b["sentence"] == a["sentence"] + 1
 
 
 def test_live_text_is_kept_when_vllm_fails():
