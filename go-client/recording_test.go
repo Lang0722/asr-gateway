@@ -97,7 +97,7 @@ func stop(t *testing.T, r *Recording) (string, error) {
 func TestWholeRecording(t *testing.T) {
 	audio := sound(1234)
 	url := gateway(t, func(_ int, c *client) {
-		if c.start["language"] != "en" || c.start["smoothing"] != false || c.start["punctuation"] != nil {
+		if c.start["language"] != "en" || c.start["smoothing"] != false || c.start["punctuation"] != nil || c.start["resumable"] != true {
 			t.Errorf("start = %v", c.start)
 		}
 		c.readUntil(all)
@@ -129,33 +129,78 @@ func TestWholeRecording(t *testing.T) {
 	r.Cancel()
 }
 
-func TestTextNeverDisappears(t *testing.T) {
+func TestLongSpeechIsCut(t *testing.T) {
 	step := make(chan struct{})
 	url := gateway(t, func(_ int, c *client) {
 		for _, e := range []string{
-			`{"type":"partial","sentence":1,"text":"One two"}`,
-			`{"type":"speech_start","sentence":2}`,
-			`{"type":"partial","sentence":2,"text":"three"}`, // Before the first final
-			`{"type":"final","sentence":1,"text":"One, two."}`,
+			`{"type":"partial","sentence":1,"text":"One two three"}`,
+			`{"type":"final","sentence":1,"text":"One, two.","next":{"type":"partial","sentence":2,"text":"three"}}`,
 			`{"type":"polished","sentence":1,"text":"Two."}`,
+			`{"type":"partial","sentence":2,"text":"three four"}`,
 		} {
 			c.send("%s", e)
 			step <- struct{}{}
 		}
 		c.readUntil(all)
-		c.finish(2, "Three.")
+		c.finish(2, "Three four.")
 	})
 	r := Start(url, Options{})
-	for _, want := range []Update{{"", "One two"}, {}, {"", "One two three"}, {"One, two.", " three"}, {"Two.", " three"}} {
+	for _, want := range []Update{{"", "One two three"}, {"One, two.", " three"}, {"Two.", " three"}, {"Two.", " three four"}} {
 		<-step
-		if want == (Update{}) {
-			continue
-		}
 		if got := <-r.Updates(); got != want {
 			t.Errorf("got %+v, want %+v", got, want)
 		}
 	}
-	if text, err := stop(t, r); text != "Two. Three." || err != nil {
+	if text, err := stop(t, r); text != "Two. Three four." || err != nil {
+		t.Fatalf("%q %v", text, err)
+	}
+}
+
+func TestReconnectKeepsTheTextOnTheScreen(t *testing.T) {
+	step := make(chan struct{})
+	url := gateway(t, func(n int, c *client) {
+		c.readUntil(1000 * bytesPerMS)
+		if n == 1 {
+			c.send(`{"type":"partial","sentence":1,"text":"one two three","heard_ms":1000}`)
+			<-step
+			return
+		}
+		c.send(`{"type":"partial","sentence":1,"text":"one","heard_ms":300}`)
+		c.send(`{"type":"final","sentence":1,"text":"One two.","end_ms":600,"heard_ms":600}`)
+		c.send(`{"type":"partial","sentence":2,"text":"three","heard_ms":1000}`)
+		c.readUntil(all)
+		c.finish(2, "Three.")
+	})
+	r := Start(url, Options{})
+	r.Write(sound(1000))
+	for i, want := range []Update{{"", "one two three"}, {"One two.", " three"}} {
+		if got := <-r.Updates(); got != want {
+			t.Errorf("got %+v, want %+v", got, want)
+		}
+		if i == 0 {
+			close(step)
+		}
+	}
+	if text, err := stop(t, r); text != "One two. Three." || err != nil {
+		t.Fatalf("%q %v", text, err)
+	}
+}
+
+func TestBreakAfterALongTimeWithoutText(t *testing.T) {
+	url := gateway(t, func(n int, c *client) {
+		if n == 1 {
+			c.readUntil(6000 * bytesPerMS)
+			return
+		}
+		c.readUntil(all)
+		c.finish(1, "All of it.")
+	})
+	r := start(url, Options{}, timing{300 * time.Millisecond, time.Second})
+	for range 6 { // Longer than giveUp
+		r.Write(sound(1000))
+		time.Sleep(100 * time.Millisecond)
+	}
+	if text, err := stop(t, r); text != "All of it." || err != nil {
 		t.Fatalf("%q %v", text, err)
 	}
 }
@@ -233,6 +278,7 @@ func TestGivesUpWithTheTextItHas(t *testing.T) {
 
 func TestWrongToken(t *testing.T) {
 	r := Start(gateway(t, nil), Options{Token: "wrong"})
+	r.Write(sound(10))
 	_, err := stop(t, r)
 	var e *Error
 	if !errors.As(err, &e) || e.Code != "unauthorized" {
@@ -241,9 +287,10 @@ func TestWrongToken(t *testing.T) {
 }
 
 func TestMissingWordsAreReported(t *testing.T) {
-	url := gateway(t, func(_ int, c *client) {
+	const problem = `{"type":"error","code":"asr_unavailable","message":"m","sentence":1}`
+	url := gateway(t, func(n int, c *client) {
 		c.readUntil(all)
-		c.send(`{"type":"error","code":"asr_unavailable","message":"m","sentence":1}`)
+		c.send(problem)
 		c.finish(1, "Half a")
 	})
 	r := Start(url, Options{})
@@ -253,6 +300,20 @@ func TestMissingWordsAreReported(t *testing.T) {
 	if text != "Half a" || !errors.As(err, &e) || e.Code != "asr_unavailable" {
 		t.Fatalf("%q %v", text, err)
 	}
+
+	url = gateway(t, func(n int, c *client) {
+		c.readUntil(all)
+		if n == 1 { // Breaks before the text, so the next connection gets the chance to do better
+			c.send(problem)
+			return
+		}
+		c.finish(1, "Whole.")
+	})
+	r = Start(url, Options{})
+	r.Write(sound(100))
+	if text, err := stop(t, r); text != "Whole." || err != nil {
+		t.Fatalf("%q %v", text, err)
+	}
 }
 
 func TestPausedMicrophone(t *testing.T) {
@@ -260,11 +321,15 @@ func TestPausedMicrophone(t *testing.T) {
 	url := gateway(t, func(n int, c *client) {
 		if n == 1 {
 			c.readUntil(500 * bytesPerMS)
-			c.send(`{"type":"final","sentence":1,"text":"One.","end_ms":500}`)
+			c.send(`{"type":"final","sentence":1,"text":"One.","end_ms":300}`)
+			c.send(`{"type":"silence","end_ms":500}`)
 			c.send(`{"type":"error","code":"idle_timeout","fatal":true}`)
 			return
 		}
 		c.readUntil(all)
+		if !bytes.Equal(c.audio, audio[500*bytesPerMS:]) {
+			t.Errorf("connection 2 got %d ms", len(c.audio)/bytesPerMS)
+		}
 		c.finish(1, "Two.")
 	})
 	r := Start(url, Options{})
@@ -275,11 +340,13 @@ func TestPausedMicrophone(t *testing.T) {
 		t.Fatalf("%q %v", text, err)
 	}
 
+	var connections atomic.Int64
 	r = Start(gateway(t, func(_ int, c *client) {
+		connections.Add(1)
 		c.send(`{"type":"error","code":"idle_timeout","fatal":true}`)
 	}), Options{})
 	time.Sleep(100 * time.Millisecond)
-	if text, err := stop(t, r); text != "" || err != nil {
+	if text, err := stop(t, r); text != "" || err != nil || connections.Load() != 1 {
 		t.Fatalf("stop while paused: %q %v", text, err)
 	}
 }
@@ -293,7 +360,7 @@ func TestDeadNetworkIsNoticed(t *testing.T) {
 		c.readUntil(all)
 		c.finish(1, "Back.")
 	})
-	r := start(url, Options{}, timing{10 * time.Second, 100 * time.Millisecond})
+	r := start(url, Options{}, timing{10 * time.Second, 50 * time.Millisecond})
 	r.Write(sound(300))
 	time.Sleep(500 * time.Millisecond)
 	if text, err := stop(t, r); text != "Back." || err != nil {
@@ -301,25 +368,29 @@ func TestDeadNetworkIsNoticed(t *testing.T) {
 	}
 }
 
-func TestLongSilenceUsesLittleMemory(t *testing.T) {
-	url := gateway(t, func(_ int, c *client) { c.ws.SetReadLimit(-1); c.readUntil(all); c.finish(1, "") })
+func TestSilenceNeedsNoMemory(t *testing.T) {
+	url := gateway(t, func(_ int, c *client) {
+		for ms := 1000; c.readUntil(ms * bytesPerMS); ms += 1000 {
+			c.send(`{"type":"silence","end_ms":%d}`, ms)
+		}
+		c.finish(1, "")
+	})
 	r := Start(url, Options{})
-	block := make([]byte, 1000*bytesPerMS)
-	for range 300 { // Five minutes
+	for range 150 { // More than maxUnsaved, written much faster than real time
 		for {
-			if _, err := r.Write(block); err == nil {
+			if _, err := r.Write(make([]byte, 1000*bytesPerMS)); err == nil {
 				break
 			}
-			time.Sleep(time.Millisecond) // Written much faster than real time
+			time.Sleep(time.Millisecond)
 		}
 	}
-	size := 0
-	for sent := false; !sent; time.Sleep(time.Millisecond) {
+	size := all
+	for end := time.Now().Add(5 * time.Second); size > 1000*bytesPerMS && time.Now().Before(end); time.Sleep(time.Millisecond) {
 		r.mu.Lock()
-		size, sent = len(r.audio), r.sent == r.start+int64(len(r.audio))
+		size = len(r.audio)
 		r.mu.Unlock()
 	}
-	if size > 3*silenceKept {
+	if size > 1000*bytesPerMS {
 		t.Errorf("%d ms kept", size/bytesPerMS)
 	}
 	if _, err := stop(t, r); err != nil {

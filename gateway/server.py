@@ -52,7 +52,7 @@ def work(sock):
     DrainingServer(uvicorn.Config(
         "gateway.server:make_app", factory=True, access_log=False, log_config=None,
         ws_max_size=2**20,                    # About 30 s of audio in one message
-        ws_max_queue=16,                      # Then the client has to wait
+        ws_ping_timeout=40,                   # Answers come late when a client sends much audio
         ws_per_message_deflate=False,         # Audio does not compress, it only costs CPU
     )).run(sockets=[sock])
 

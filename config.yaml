@@ -17,13 +17,11 @@ asr:                     # Your existing vLLM server
   base_url: http://localhost:8000/v1
   model: Qwen/Qwen3-ASR-1.7B     # Must match the name shown by  GET /v1/models
   api_key: EMPTY
-  timeout_sec: 15
+  timeout_sec: 10        # Then the request counts as failed, and final text is tried again
   max_parallel_final: 32 # Final requests at once, for each worker
 
 vad:                     # Finds speech and pauses
   threshold: 0.5         # Raise to 0.6-0.7 if background noise triggers it
-  min_speech_ms: 100     # Shorter sounds are ignored
-  pause_ms: 400          # After this pause, everything said so far is read again (second pass)
   split_after_sec: 15    # Longer speech is split at the end of a sentence
 
 live:                    # Draft text shown while the person is still speaking

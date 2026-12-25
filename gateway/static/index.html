@@ -78,19 +78,25 @@ registerProcessor('pcm', Pcm);`;
 
 function status(text, bad) { $('status').textContent = text; $('status').className = bad ? 'bad' : ''; }
 
-function line(r, n) {
-  if (!r.lines[n]) { r.lines[n] = document.createElement('span'); $('out').append(r.lines[n], ' '); }
-  return r.lines[n];
+function draw(r) {
+  const wide = /[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]/;      // Needs no space next to it
+  let before = '';
+  $('out').replaceChildren(...Object.values(r.lines).filter(l => l.text).map(l => {
+    const span = document.createElement('span');
+    const gap = before && !wide.test(before.slice(-1)) && !wide.test(l.text[0]) ? ' ' : '';
+    span.textContent = gap + l.text;
+    span.className = l.type === 'partial' ? 'draft' : '';
+    if (l.raw_text) span.title = 'Original: ' + l.raw_text;
+    before = l.text;
+    return span;
+  }));
 }
 
 function show(r, e) {
-  if (e.type === 'partial') {
-    const p = line(r, e.sentence), d = document.createElement('span');
-    d.className = 'draft'; d.textContent = e.draft;
-    p.replaceChildren(e.stable, d);
-  } else if (e.type === 'final' || e.type === 'polished') {
-    const p = line(r, e.sentence); p.textContent = e.text; p.title = 'Original: ' + e.raw_text;
-    if (!e.text) p.remove();
+  if (e.type === 'partial' || e.type === 'final' || e.type === 'polished') {
+    r.lines[e.sentence] = { raw_text: r.lines[e.sentence]?.raw_text, ...e };
+    if (e.next) r.lines[e.next.sentence] = e.next;     // It was cut in mid-speech, and this is the rest
+    draw(r);
   } else if (e.type === 'error') { r.failed = true; status(e.message, true); }
   else if (e.type === 'done') { r.done = true; if (!r.failed) status('Finished'); }
 }

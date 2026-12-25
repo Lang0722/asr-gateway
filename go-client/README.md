@@ -28,7 +28,10 @@ One `Recording` is one press of the microphone button:
 - `Stop` returns the text it has even when `err` is set. Then some words may be missing.
 - `Cancel` drops the recording. Calling it after `Stop` does nothing.
 - If the connection breaks or the gateway restarts, the client connects again and sends the audio
-  that has no final text yet. It gives up after 30 s without progress.
+  that has no final text yet. The text stays on the screen meanwhile. It gives up after 60 s
+  without progress.
+- Write audio at speaking speed. `Write` returns `ErrOffline` when 2 minutes of audio wait for text.
+- Use the gateway and the client from the same version of this repository.
 
 See `cmd/example` for a complete program.
 

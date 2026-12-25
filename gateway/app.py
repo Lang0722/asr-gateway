@@ -14,7 +14,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from . import metrics
-from .asr_client import ASRClient
+from .asr_client import ASRClient, ASRError
 from .number_format import warm_up
 from .session import Session
 from .smoothing import LLMPolish
@@ -40,6 +40,7 @@ ENDINGS = {
     "session_limit": ("The connection was open for too long", 1000),
     "restarting": ("The gateway is restarting, please connect again", 1012),
     "slow_client": ("Messages were not read quickly enough", 1008),
+    "asr_unavailable": ("The speech model does not answer", 1013),
     "unauthorized": ("Wrong or missing access token", 1008),
     "internal": ("Unexpected error in the gateway", 1011),
 }
@@ -117,7 +118,7 @@ class Gateway:
             metrics.LOOP_LAG.set(self.lag)
             metrics.BUSY.set(self.busy)
             for c in list(self.connections):
-                if now - c.last_audio > limits["idle_timeout_sec"]:
+                if c.receiving and now - c.last_audio > limits["idle_timeout_sec"]:
                     c.end("idle_timeout")
                 elif now - c.began > limits["max_session_min"] * 60:
                     c.end("session_limit")
@@ -140,7 +141,8 @@ class Connection:
         self.gw, self.socket = gateway, socket
         self.session = self.task = None
         self.reason = None          # Set when the gateway decides to end this connection
-        self.receiving = False
+        self.receiving = False      # Waiting for the client
+        self.resumable = False      # The client connects again and sends unfinished audio again
         self.gone = False
         self.lock = asyncio.Lock()
         self.began = self.last_audio = time.monotonic()
@@ -180,8 +182,7 @@ class Connection:
         self.task = asyncio.create_task(self._serve(authorized))
         try:
             try:
-                await self.task
-                if self.reason is None:
+                if await self.task:
                     return "done"
             except asyncio.CancelledError:
                 if self.reason is None:
@@ -192,11 +193,13 @@ class Connection:
             except BadRequest as e:
                 await self._fail("bad_request", str(e), 1008)
                 return "bad_request"
+            except ASRError:
+                self.reason = "asr_unavailable"
             except Exception:
                 log.exception("connection failed")
                 self.reason = "internal"
-            if self.session and not self.gone and self.reason != "internal":
-                try:                          # Deliver the audio we already have
+            if self.session and not self.gone and self._finish_first():
+                try:
                     async with asyncio.timeout(FINISH_SEC):
                         await self.session.finish()
                 except TimeoutError:
@@ -206,6 +209,13 @@ class Connection:
         finally:
             if self.session:
                 await self.session.close()
+
+    def _finish_first(self):
+        """Whether the audio we already have still gets its text on this connection."""
+        if self.reason == "idle_timeout":
+            return True
+        # A client that can resume gets better text that way, because no sentence is broken.
+        return self.reason in ("restarting", "session_limit") and not self.resumable
 
     async def _fail(self, code, message, close_code):
         await self.send({"type": "error", "code": code, "message": message, "fatal": True})
@@ -221,6 +231,7 @@ class Connection:
                 pass
 
     async def _serve(self, authorized):
+        """Returns True after a complete recording. Otherwise self.reason says why it ended."""
         gw = self.gw
         await self.socket.accept()
         try:
@@ -233,8 +244,9 @@ class Connection:
             raise BadRequest('The first message must be {"type": "start"}')
         if gw.token and not authorized and not gw.token_ok(message.get("token", "")):
             self.reason = "unauthorized"
-            return
+            return False
         options = read_options(gw.config["defaults"], message)
+        self.resumable = message.get("resumable") is True
         self.session = Session(gw.asr, options, gw.config["vad"], gw.config["live"],
                                gw.live_slots, gw.final_slots, self.send, gw.polish)
         await self.send({"type": "ready", "sample_rate": 16000, "options": options})
@@ -245,7 +257,6 @@ class Connection:
             if audio:
                 if len(audio) % 2:
                     raise BadRequest("Audio must be 16-bit PCM, so blocks need an even size")
-                self.last_audio = time.monotonic()
                 await self.session.add_audio(audio)
                 self.last_audio = time.monotonic()
             elif message.get("text"):
@@ -254,12 +265,11 @@ class Connection:
                 except json.JSONDecodeError:
                     raise BadRequest("Text messages must be JSON") from None
                 if isinstance(command, dict) and command.get("type") == "stop":
-                    self.last_audio = float("inf")    # Waiting for vLLM is not idling
                     await self.session.finish()
-                    if self.reason is None:
-                        await self.send({"type": "done"})
-                        await self._close()
-                    return
+                    await self.send({"type": "done"})
+                    await self._close()
+                    return True
+        return False
 
 
 def create_app(gateway):

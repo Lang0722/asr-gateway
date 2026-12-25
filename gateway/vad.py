@@ -1,8 +1,7 @@
-"""Finds sentences and pauses in a live audio stream with Silero VAD.
+"""Listens to a live audio stream with Silero VAD and keeps the audio of the open sentence.
 
 Audio is 16 kHz mono int16. Silero reads it in frames of 512 samples (32 ms).
 """
-from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -47,161 +46,132 @@ class SpeechProbability:
         return float(out[0, 0])
 
 
-def _frames(ms):
+def frames(ms):
     return max(1, round(ms / FRAME_MS))
 
 
-class SentenceSplitter:
-    """Feed audio in, get events out.
+class Listener:
+    """Keeps the audio of the sentence that is being spoken.
 
-    A sentence stays open across pauses, because the speech model is much more
-    accurate with context. feed() returns a list of:
-      ("start", None)   someone began to speak
-      ("pause", None)   a short pause; the sentence may still go on
-      ("end", {"audio", "start_ms", "end_ms"})
-    While a sentence is open, audio() returns all of it up to the last spoken word.
+    A sentence stays open across pauses, because the speech model is much more accurate
+    with context. The middle of each pause is removed, because the model writes a full
+    stop at every long pause, also when people only stop to think.
+
+    No sound is ever thrown away: whatever might be speech stays in the audio, and the
+    speech model decides. Places in the audio are counted in frames.
     """
 
-    PRE_ROLL = _frames(320)      # Kept from before speech was detected
-    TAIL = _frames(200)          # Kept after the last word
-    # The model writes a full stop at every long pause, also when people only stop
-    # to think. So the middle of a pause is removed before the model hears it.
-    GAP_START, GAP_END = _frames(300), _frames(160)
-    CUT_PAUSE = _frames(250)     # A pause this long is a possible place to cut
-    HARD_LIMIT = _frames(28000)  # vLLM splits audio by itself above 30 s
-    CUT_SEARCH = _frames(12000)  # At the hard limit, look this far back for a pause
+    LEAD_IN = frames(320)        # Kept from before the first sound
+    KEEP_AFTER = frames(300)     # Kept after a sound
+    KEEP_BEFORE = frames(160)    # Kept before the next sound
+    PAUSE = frames(400)
+    GAP = frames(250)            # Silence this long is a possible place to cut
+    MAYBE = frames(3000)         # Kept of sounds that never became clear speech
+    LOOK_BACK = frames(12000)    # Where to look for a place when nobody pauses
 
-    def __init__(self, threshold=0.5, min_speech_ms=100, pause_ms=400, end_silence_ms=10000,
-                 probability=None):
-        self.prob = probability or SpeechProbability()
-        self.on, self.off = threshold, max(threshold - 0.15, 0.05)
-        self.min_speech, self.pause = _frames(min_speech_ms), _frames(pause_ms)
-        self.end_silence = _frames(end_silence_ms)
-        self.pre = deque(maxlen=self.PRE_ROLL)
+    def __init__(self, threshold=0.5, end_silence_ms=10000, probability=None):
+        self.probability = probability or SpeechProbability()
+        self.sure, self.maybe = threshold, threshold / 2
+        self.end_silence = frames(end_silence_ms)
         self.rest = np.zeros(0, dtype=np.int16)
-        self.position = 0            # Frames received so far
-        self._clear()
+        self.first = 0               # Position of frames[0] in the stream
+        self.frames = []             # None = removed from the middle of a pause
+        self._reset()
 
-    def _clear(self):
-        self.frames = []
-        self.gap, self.gap_size = deque(maxlen=self.GAP_END), 0      # Middle and end of a pause
-        self.active = self.announced = False
-        self.silence = self.voiced = 0
-        self.last_word = 0           # Number of frames up to the last speech
-        self.cuts = []               # (frame, length of the pause) of possible places to cut
-        self.shifts = [(0, 0)]       # (frame, add this to get the position in the stream)
+    def _reset(self):
+        self.speaking = False        # Clear speech was heard in this sentence
+        self.sound_end = 0           # Number of frames up to the last sound
+        self.quiet = 0               # Frames since the last sound
+        self.unsure = 0              # Frames since the last clear speech
+        self.removed = 0             # Frames removed before sound_end
+        self.gaps = {}               # Place in the middle of a pause -> its length
 
-    def _stream_ms(self, frame):
-        shift = next(add for start, add in reversed(self.shifts) if start <= frame)
-        return (frame + shift) * FRAME_MS
-
-    def feed(self, samples):
+    def split(self, samples):
+        """Cuts the audio into frames. What is left over waits for the next audio."""
         data = np.concatenate([self.rest, samples])
         count = len(data) // FRAME
         self.rest = data[count * FRAME:]
-        events = []
-        for i in range(count):
-            frame = data[i * FRAME:(i + 1) * FRAME]
-            self._step(frame, self.prob(frame), events)
-        return events
+        return [data[i * FRAME:(i + 1) * FRAME] for i in range(count)]
 
-    def _step(self, frame, p, events):
-        self.position += 1
-        if not self.active:
-            if p < self.on:
-                self.pre.append(frame)
-                return
-            self.active = True
-            self.frames = list(self.pre)
-            self.shifts = [(0, self.position - 1 - len(self.pre))]
-            self.pre.clear()
-
-        # Speech must be clear to begin, but may fade a little before it counts as over.
-        if p >= self.on or (p >= self.off and self.silence == 0):
-            if self.silence:
-                self._end_gap()
-            self.frames.append(frame)
-            self.voiced += p >= self.on
-            self.silence = 0
-            self.last_word = len(self.frames)
+    def hear(self, frame):
+        """Takes one frame. Returns "start" at the first clear speech, "end" after a long silence."""
+        p = self.probability(frame)
+        self.frames.append(frame)
+        self.unsure = 0 if p >= self.sure else self.unsure + 1
+        if p >= self.maybe:
+            self._sound()
         else:
-            self.silence += 1
-            if self.silence <= self.GAP_START:
-                self.frames.append(frame)
-            else:
-                self.gap.append(frame)
-                self.gap_size += 1
+            self.quiet += 1
+            if self.sound_end and self.quiet > self.KEEP_AFTER + self.KEEP_BEFORE:
+                self.frames[-1 - self.KEEP_BEFORE] = None
+        if self.speaking:
+            # Not while there is a sound, because that may be the next word.
+            return "end" if self.unsure >= self.end_silence and self.quiet >= self.KEEP_AFTER else None
+        if p >= self.sure:
+            self.speaking = True
+            return "start"
+        # Nobody has clearly spoken yet, so only the newest audio matters.
+        if self.sound_end and self.quiet >= self.end_silence:
+            self._reset()
+        self._forget(len(self.frames) - (self.MAYBE if self.sound_end else self.LEAD_IN))
+        return None
 
-        if not self.announced:
-            if self.voiced >= self.min_speech:
-                self.announced = True
-                events.append(("start", None))
-            elif self.silence >= self.GAP_START:
-                self._close()        # Only a click or a bump
-            return
-        if self.silence >= self.end_silence:
-            self._end(events)
-        elif self.silence == self.pause:
-            events.append(("pause", None))
-        elif len(self.frames) >= self.HARD_LIMIT:
-            events += [("end", self.cut(self._best_cut())), ("start", None)]
+    def _sound(self):
+        if self.sound_end:
+            if self.quiet >= self.GAP:
+                self.gaps[self.sound_end + self.quiet // 2] = self.quiet
+            self.removed += max(0, self.quiet - self.KEEP_AFTER - self.KEEP_BEFORE)
+        self.quiet = 0
+        self.sound_end = len(self.frames)
 
-    def _end_gap(self):
-        """Speech goes on after a pause: keep only the start and end of the pause."""
-        removed = self.gap_size - len(self.gap)
-        if removed:
-            self.shifts.append((len(self.frames), self.shifts[-1][1] + removed))
-        self.frames += self.gap
-        self.gap.clear()
-        self.gap_size = 0
-        if self.silence >= self.CUT_PAUSE:
-            self.cuts.append(((self.last_word + len(self.frames)) // 2, self.silence))
+    def _forget(self, count):
+        """Removes the first frames."""
+        if count > 0:
+            self.frames = self.frames[count:]
+            self.first += count
+            self.sound_end = max(0, self.sound_end - count)
+            self.gaps = {place - count: size for place, size in self.gaps.items() if place > count}
+            self.removed = sum(f is None for f in self.frames[:self.sound_end])
 
-    def _end(self, events):
-        used = min(len(self.frames), self.last_word + self.TAIL)
-        events.append(("end", {"audio": self.audio(), "start_ms": self._stream_ms(0),
-                               "end_ms": self._stream_ms(used)}))
-        self._close()
+    @property
+    def heard(self):
+        """The place up to which the audio matters. It stays the same while nobody speaks."""
+        return min(len(self.frames), self.sound_end + self.KEEP_AFTER)
 
-    def _close(self):
-        """Back to waiting. The newest unused silence becomes the next lead-in."""
-        unused = [*(self.frames[self.last_word + self.TAIL:] if self.announced else self.frames),
-                  *self.gap]
-        self._clear()
-        self.pre.extend(unused[-self.PRE_ROLL:])
+    @property
+    def seconds(self):
+        """The length of audio()."""
+        return (self.heard - self.removed) * FRAME_MS / 1000
 
-    def cut(self, frame):
-        """Ends the sentence at this frame. The rest becomes the next open sentence."""
-        info = {"audio": np.concatenate(self.frames[:frame]), "start_ms": self._stream_ms(0),
-                "end_ms": self._stream_ms(frame)}
-        first = self._stream_ms(frame) // FRAME_MS
-        self.frames = self.frames[frame:]
-        self.last_word = max(0, self.last_word - frame)
-        self.cuts = [(f - frame, size) for f, size in self.cuts if f > frame]
-        self.shifts = [(0, first)] + [(f - frame, add + frame) for f, add in self.shifts if f > frame]
-        return info
+    @property
+    def pausing(self):
+        return self.quiet >= self.PAUSE
 
-    def _best_cut(self):
-        """The longest recent pause, or the quietest moment if there was no pause."""
-        recent = [c for c in self.cuts if c[0] >= len(self.frames) - self.CUT_SEARCH]
-        if recent:
-            return max(recent, key=lambda c: c[1])[0]
-        sound = np.concatenate(self.frames[-self.CUT_SEARCH:]).astype(np.float32).reshape(-1, FRAME)
-        loudness = np.convolve(np.sqrt((sound ** 2).mean(axis=1)), np.ones(3) / 3, mode="valid")
-        return len(self.frames) - len(sound) + int(np.argmin(loudness)) + 2
-
-    def audio(self):
-        used = self.frames[:self.last_word + self.TAIL]
+    def audio(self, place=None):
+        """The audio up to this place, without the middle of the pauses."""
+        used = [f for f in self.frames[:self.heard if place is None else place] if f is not None]
         return np.concatenate(used) if used else np.zeros(0, dtype=np.int16)
 
-    def flush(self):
-        """The client pressed stop: finish whatever is being said."""
-        events = []
-        if len(self.rest):
-            events += self.feed(np.zeros(FRAME - len(self.rest), dtype=np.int16))
-        if self.active and self.voiced:      # Even a very short word counts now
-            if not self.announced:
-                self.announced = True
-                events.append(("start", None))
-            self._end(events)
-        return events
+    def stream_ms(self, place=None):
+        """The time of this place in the whole recording, or of the newest audio."""
+        return (self.first + (len(self.frames) if place is None else place)) * FRAME_MS
+
+    def cut(self, place):
+        """Forgets everything before this place. If speech follows, it is the next sentence."""
+        self._forget(place)
+        if not self.sound_end:
+            self._reset()
+
+    def quietest(self, not_near=()):
+        """The quietest recent moment, for someone who never pauses."""
+        recent = [i for i in range(max(0, len(self.frames) - self.LOOK_BACK), self.sound_end - frames(1000))
+                  if self.frames[i] is not None]
+        if len(recent) < 3:
+            return None
+        sound = np.stack([self.frames[i] for i in recent]).astype(np.float32)
+        loudness = np.convolve(np.sqrt((sound ** 2).mean(axis=1)), np.ones(3) / 3, mode="same")
+        loudness[[0, -1]] = np.inf
+        for place in not_near:
+            loudness[np.abs(np.array(recent) - place) < frames(500)] = np.inf
+        best = int(np.argmin(loudness))
+        return recent[best] + 1 if np.isfinite(loudness[best]) else None

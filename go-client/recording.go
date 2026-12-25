@@ -40,13 +40,14 @@ const (
 	bytesPerMS  = SampleRate * 2 / 1000
 	blockSize   = 100 * bytesPerMS     // One message
 	maxUnsaved  = 120_000 * bytesPerMS // Audio kept while there is no final text for it
-	silenceKept = 10_000 * bytesPerMS  // Audio kept while nobody speaks
 	dialTimeout = 10 * time.Second
+	firstPause  = 100 * time.Millisecond // Before connecting again
+	longPause   = 3 * time.Second
 )
 
 type timing struct {
 	giveUp time.Duration // After this long without any progress
-	ping   time.Duration // Finds a dead network within two intervals
+	ping   time.Duration // Finds a dead network within about four intervals
 }
 
 // Options for one recording. Nil and empty fields use the gateway's config.yaml.
@@ -70,18 +71,14 @@ type Update struct {
 	Live  string // Follows Final and may still change
 }
 
-type sentence struct {
-	text  string
-	final bool
-}
-
 // Text returns all text.
 func (u Update) Text() string { return u.Final + u.Live }
 
 var (
 	// ErrClosed is returned by Write after Stop or Cancel.
 	ErrClosed = errors.New("asr gateway: recording is closed")
-	// ErrOffline means the gateway could not be reached for too long.
+	// ErrOffline means that there was no working connection for too long. Write also
+	// returns it while two minutes of audio are waiting for their text.
 	ErrOffline = errors.New("asr gateway: no connection")
 )
 
@@ -95,28 +92,35 @@ type Recording struct {
 	updates chan Update
 	done    chan struct{} // Closed when run has ended
 
-	mu        sync.Mutex
-	wake      chan struct{} // Closed and replaced when there is something to send
-	audio     []byte        // Audio without final text
-	start     int64         // Position of audio[0] in the recording, in bytes
-	sent      int64         // Position up to which this connection has the audio
-	lastWrite time.Time
-	stopping  bool
-	speaking  bool // The gateway has heard speech that has no final text yet
-	sentences []sentence
+	mu       sync.Mutex
+	wake     chan struct{} // Closed and replaced when there is something to send
+	audio    []byte        // Audio that has no final text yet
+	start    int64         // Position of audio[0] in the recording, in bytes
+	sent     int64         // Position up to which this connection has the audio
+	everSent int64         // The furthest position that any connection had
+	progress time.Time     // When new audio was sent or audio got its final text
+	stopping bool
+
+	sentences []string // Finished sentences
+	final     string   // All of them together
+	live      string   // Text of the open sentence
+	covered   int64    // This text covers the audio up to here
+	shown     Update   // What the user sees ...
+	shownTo   int64    // ... and the audio it covers
+	problem   error    // Why the next final text may miss some words
 	err       error
 }
 
 // Start begins a recording. It never blocks and never fails; problems with the
 // connection are reported by Stop and Err.
 func Start(url string, opt Options) *Recording {
-	return start(url, opt, timing{giveUp: 30 * time.Second, ping: 5 * time.Second})
+	return start(url, opt, timing{giveUp: time.Minute, ping: 5 * time.Second})
 }
 
 func start(url string, opt Options, wait timing) *Recording {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Recording{url: url, opt: opt, wait: wait, ctx: ctx, cancel: cancel, updates: make(chan Update, 1),
-		done: make(chan struct{}), wake: make(chan struct{})}
+		done: make(chan struct{}), wake: make(chan struct{}), progress: time.Now()}
 	go r.run()
 	return r
 }
@@ -136,7 +140,6 @@ func (r *Recording) Write(pcm []byte) (int, error) {
 		return 0, ErrOffline
 	}
 	r.audio = append(r.audio, pcm...)
-	r.lastWrite = time.Now()
 	r.signal()
 	return len(pcm), nil
 }
@@ -149,7 +152,7 @@ func (r *Recording) Updates() <-chan Update { return r.updates }
 func (r *Recording) Text() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.current().Text()
+	return r.shown.Text()
 }
 
 // Err returns why the recording ended early or may miss some words, or nil.
@@ -188,30 +191,20 @@ func (r *Recording) signal() {
 	r.wake = make(chan struct{})
 }
 
-// current joins the text. The caller holds mu.
-func (r *Recording) current() Update {
-	text, final := "", 0
-	for i, sentence := range r.sentences {
-		text = join(text, sentence.text)
-		if sentence.final && final == i {
-			final++
-		}
-	}
-	u := Update{}
-	for _, sentence := range r.sentences[:final] {
-		u.Final = join(u.Final, sentence.text)
-	}
-	u.Live = text[len(u.Final):]
-	return u
-}
-
-// publish replaces an update that nobody has read yet. The caller holds mu.
+// publish shows the newest text, instead of an update that nobody has read yet.
+// After a reconnect it waits until the new connection has read as much audio as
+// the old one, so no words leave the screen. The caller holds mu.
 func (r *Recording) publish() {
+	if r.covered < r.shownTo {
+		return
+	}
+	r.shown = Update{Final: r.final, Live: join(r.final, r.live)[len(r.final):]}
+	r.shownTo = r.covered
 	select {
 	case <-r.updates:
 	default:
 	}
-	r.updates <- r.current()
+	r.updates <- r.shown
 }
 
 // run connects, and connects again after a failure, until the text is complete.
@@ -219,35 +212,42 @@ func (r *Recording) run() {
 	defer close(r.done)
 	defer close(r.updates)
 	defer r.cancel()
-	lastProgress, pause := time.Now(), 100*time.Millisecond
+	pause := firstPause
 	for {
-		progress, err := r.session()
+		if r.nothingLeft() {
+			r.finish()
+			return
+		}
+		began := time.Now()
+		err := r.session()
 		if err == nil || r.ctx.Err() != nil {
 			return
 		}
 		var e *Error
 		if errors.As(err, &e) && e.Code == "idle_timeout" {
-			if !r.waitForAudio() { // The microphone was paused. Connect again when it goes on
-				return
-			}
-			progress = true
-		} else if !retryable(err) {
+			r.waitForAudio() // The microphone was paused
+			continue
+		}
+		if !retryable(err) {
 			r.fail(err)
 			return
 		}
-		if progress {
-			lastProgress, pause = time.Now(), 100*time.Millisecond
-		}
-		if time.Since(lastProgress) > r.wait.giveUp {
+		r.mu.Lock()
+		progress := r.progress
+		r.mu.Unlock()
+		if time.Since(progress) > r.wait.giveUp {
 			r.fail(fmt.Errorf("%w: %w", ErrOffline, err))
 			return
+		}
+		if progress.After(began) {
+			pause = firstPause
 		}
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-time.After(pause/2 + rand.N(pause)):
 		}
-		pause = min(pause*2, 3*time.Second)
+		pause = min(pause*2, longPause)
 	}
 }
 
@@ -257,45 +257,52 @@ func (r *Recording) fail(err error) {
 	r.err = err
 }
 
-// waitForAudio returns false when the recording ends without any more audio.
-func (r *Recording) waitForAudio() bool {
+// finish shows the final text only.
+func (r *Recording) finish() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.live, r.covered = "", r.shownTo
+	r.publish()
+}
+
+// nothingLeft reports whether the recording is complete without a connection.
+func (r *Recording) nothingLeft() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopping && len(r.audio) < 2
+}
+
+// waitForAudio returns when there is something to send, and after Stop or Cancel.
+func (r *Recording) waitForAudio() {
 	for {
 		r.mu.Lock()
-		wake, stopping := r.wake, r.stopping
-		// Audio written a moment ago may have crossed with the gateway's goodbye.
-		more := r.start+int64(len(r.audio)) > r.sent+1 || time.Since(r.lastWrite) < 5*time.Second
+		wake, ready := r.wake, r.stopping || len(r.audio) >= blockSize
+		r.progress = time.Now()
 		r.mu.Unlock()
-		if more || stopping {
-			return more
+		if ready {
+			return
 		}
 		select {
 		case <-wake:
 		case <-r.ctx.Done():
-			return false
+			return
 		}
 	}
 }
 
 // session runs one connection. It returns nil when the text is complete.
-// progress reports whether some text became final.
-func (r *Recording) session() (progress bool, err error) {
+func (r *Recording) session() error {
 	dialCtx, cancelDial := context.WithTimeout(r.ctx, dialTimeout)
 	defer cancelDial()
 	c, err := dial(dialCtx, r.url, r.opt)
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	r.mu.Lock()
-	first := r.start // This connection's audio begins here
-	r.sent = first
-	earlier := 0 // Its sentence 1 follows these sentences
-	for earlier < len(r.sentences) && r.sentences[earlier].final {
-		earlier++
-	}
-	// Keep showing the live text until the new connection replaces it.
-	r.sentences = r.sentences[:min(len(r.sentences), earlier+1)]
-	r.speaking = false
+	first, earlier := r.start, len(r.sentences) // What this connection continues
+	r.sent, r.covered = first, first
+	r.live, r.problem = "", nil
 	r.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(r.ctx)
@@ -311,68 +318,61 @@ func (r *Recording) session() (progress bool, err error) {
 	for {
 		e, err := c.read(r.ctx)
 		if err != nil {
-			return progress, err
+			return err
 		}
 		if e.Type == "done" {
 			r.finish()
-			return true, nil
+			return nil
 		}
-		progress = r.handle(e, first, earlier) || progress
+		r.handle(e, first, earlier)
 	}
 }
 
-// finish removes live text that never became final.
-func (r *Recording) finish() {
+// handle takes one event. Its times count from position first, and its sentence
+// numbers continue after the earlier sentences.
+func (r *Recording) handle(e event, first int64, earlier int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sentences = slices.DeleteFunc(r.sentences, func(s sentence) bool { return !s.final })
-	r.publish()
-}
-
-// handle returns true when a sentence became final.
-func (r *Recording) handle(e event, first int64, earlier int) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if e.Type == "error" {
-		// The gateway did what it could, but words may be missing.
-		r.err = &Error{e.Code, e.Message}
-		return false
-	}
-	index := earlier + e.Sentence - 1
-	if e.Sentence < 1 || index > len(r.sentences)+8 {
-		return false
-	}
-	for len(r.sentences) <= index {
-		r.sentences = append(r.sentences, sentence{})
-	}
-	s := &r.sentences[index]
+	end := first + e.EndMS*bytesPerMS
 	switch e.Type {
-	case "speech_start":
-		r.speaking = true
-		return false
 	case "partial":
-		if !s.final {
-			s.text = e.Text
-		}
-	case "polished":
-		s.text = e.Text
+		r.live = e.Text
 	case "final":
-		s.text, s.final = e.Text, true
-		r.speaking = index < len(r.sentences)-1
-		// This audio has its text now, so it never has to be sent again.
-		r.drop(first + int64(e.EndMS)*bytesPerMS)
+		r.sentences = append(r.sentences, e.Text)
+		r.final, r.live = join(r.final, e.Text), ""
+		if e.Next != nil { // The sentence was cut while the person was speaking
+			r.live, e.HeardMS = e.Next.Text, e.Next.HeardMS
+		}
+		if r.problem != nil {
+			r.err, r.problem = r.problem, nil
+		}
+		r.drop(end)
+	case "polished":
+		if i := earlier + e.Sentence - 1; i >= earlier && i < len(r.sentences) {
+			r.sentences[i], r.final = e.Text, ""
+			for _, text := range r.sentences {
+				r.final = join(r.final, text)
+			}
+		}
+	case "silence":
+		r.drop(end)
+		return
+	case "error": // The gateway did what it could
+		r.problem = &Error{e.Code, e.Message}
+		return
 	default:
-		return false
+		return
 	}
+	r.covered = max(r.covered, first+e.HeardMS*bytesPerMS)
 	r.publish()
-	return e.Type == "final"
 }
 
-// drop forgets the audio before position end. The caller holds mu.
+// drop forgets the audio before position end, so it is never sent again. The caller holds mu.
 func (r *Recording) drop(end int64) {
 	if n := min(end, r.sent) - r.start; n > 0 {
-		r.audio = slices.Clone(r.audio[n:])
+		r.audio = r.audio[n:] // append frees this part when it needs more room
 		r.start += n
+		r.progress = time.Now()
 	}
 }
 
@@ -386,6 +386,11 @@ func (r *Recording) send(ctx context.Context, c *conn) {
 		var block []byte
 		if len(waiting) >= blockSize || stopping {
 			block = slices.Clone(waiting[:min(len(waiting), blockSize)])
+			// Counted before it is sent, because the answer can overtake this goroutine.
+			r.sent += int64(len(block))
+			if r.sent > r.everSent {
+				r.everSent, r.progress = r.sent, time.Now()
+			}
 		}
 		r.mu.Unlock()
 
@@ -394,7 +399,6 @@ func (r *Recording) send(ctx context.Context, c *conn) {
 			if c.sendAudio(ctx, block) != nil {
 				return
 			}
-			r.markSent(len(block))
 		case stopping:
 			c.sendStop(ctx)
 			return
@@ -405,15 +409,6 @@ func (r *Recording) send(ctx context.Context, c *conn) {
 				return
 			}
 		}
-	}
-}
-
-func (r *Recording) markSent(n int) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.sent += int64(n)
-	if !r.speaking && r.sent-r.start > 2*silenceKept { // Nobody speaks, so save memory
-		r.drop(r.sent - silenceKept)
 	}
 }
 

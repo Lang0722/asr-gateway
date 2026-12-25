@@ -1,7 +1,7 @@
 """Writes spoken numbers as digits (needs the wetext package, zh and en only)."""
 import re
 
-from .live_text import COMMAS, STOPS
+from .words import COMMAS, STOPS
 
 _cache = {}
 

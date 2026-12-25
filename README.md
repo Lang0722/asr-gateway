@@ -34,15 +34,18 @@ another machine, forward the port first, then open http://localhost:9000 on your
 It behaves like the dictation in Claude Code: hold a button, speak, see live text, release, and get
 the whole text.
 
-1. **Live.** While someone speaks, all audio of the current sentences is sent again about every
-   0.5 s. More audio means more context, so the model corrects its earlier guesses.
+1. **Live.** While someone speaks, all audio of the open sentence is read again about every 0.5 s.
+   More audio means more context, so the model corrects its earlier guesses.
 2. **Pause.** After 0.4 s of silence, everything said so far is read once more (the second pass).
    Often this is already the final text when the button is released.
 3. **Thinking pauses.** The model writes a full stop at every long pause, also in the middle of a
    sentence. So the middle of each pause is removed before the model hears it.
-4. **Long speech.** After 15 s the audio is split, but only where the model still ends a sentence
-   after it heard what follows. No sentence is broken. At 28 s it is split at the longest pause.
-5. **Stop.** If something was said since the last pause, the audio is read once more. Then it is final.
+4. **Quiet and unclear sounds** are never thrown away. The speech model decides what they are.
+5. **Long speech.** The model reads at most 30 s at once. So after 15 s the audio is cut, but only
+   where the model still ends a sentence after it heard what follows. After 22 s a comma is good
+   enough, and after 25 s any pause. Punctuation and capitals are corrected, so that both parts
+   read as one text.
+6. **Stop.** If something was said since the last pause, the audio is read once more. Then it is final.
 
 ## Features
 
@@ -96,15 +99,27 @@ Connect to `ws://localhost:9000/ws`:
 
 | Event | Meaning |
 |---|---|
-| `speech_start` | A sentence began |
-| `partial` | Live text. Show `text`, which replaces the previous one. `stable` + `draft` are its two parts: `stable` rarely changes. `settled` is true after a pause, when all audio so far was read |
-| `final` | The finished sentence: `text`, `raw_text`, `start_ms`, `end_ms`, `source`. An empty `text` means it was only noise, so remove the live text |
+| `speech_start` | Someone began to speak |
+| `partial` | Live text. `text` replaces the previous one of this `sentence` |
+| `final` | The finished sentence: `text`, `raw_text`, `start_ms`, `end_ms`, `source`. An empty `text` means it was only noise. If the person was still speaking, `next` holds the `partial` of the following sentence. Show both at once, so that no word flickers |
 | `polished` | Better text from the LLM. Replaces the final with the same `sentence` number |
+| `silence` | Nobody has spoken since the last final, up to `end_ms` |
+| `waiting` | vLLM is far behind, so the gateway takes no more audio for the moment |
 | `error` | Something failed: `code` and `message`. With `fatal: true` the connection ends |
+| `done` | All text has been sent |
 
+Sentences arrive in order: each `final` comes before any text of the next sentence.
 `source` is `live` when vLLM failed and the last live text was used instead.
-A `partial` for the next sentence can arrive before the `final` of the previous one,
-so always match events by their `sentence` number.
+
+**Broken connections.** The Go client does this for you. In other languages:
+
+1. Send `"resumable": true` in the start message.
+2. Keep the audio after the `end_ms` of the newest `final` or `silence`.
+3. When the connection breaks, or ends with `restarting`, `session_limit`, `slow_client`, `internal`
+   or `asr_unavailable`, connect again and send that audio first. Times and sentence numbers begin
+   at zero again.
+4. Keep showing the old text until the new connection has caught up: `heard_ms` in `partial` and
+   `final` is the time up to which the audio is in the text.
 
 A refused connection gets HTTP 503 (full or restarting, try again) or 401 (wrong token).
 
@@ -159,10 +174,10 @@ Do not expose `/metrics` to the public. Turn `web_page` off.
 
 | Event | What happens |
 |---|---|
-| vLLM is down for up to about 7 s | Nothing is lost. The text arrives late |
-| vLLM is down for longer | Connections stay open. The last live text becomes the final (`source: live`), and the client gets a warning. Words spoken after that are lost |
+| vLLM is down while someone speaks | Nothing is lost. The text comes when vLLM is back. After about 2 minutes of waiting speech, the connection ends with `asr_unavailable` |
+| vLLM is down when the button is released | The gateway tries for 8 s. Then the last live text becomes the final (`source: live`), with a warning (`asr_unavailable`) |
 | Too many people | New connections get 503. Open ones are not affected |
-| Gateway restarts | Open connections get `drain_sec` to finish, then `restarting`. The Go client connects again and loses nothing |
+| Gateway restarts | Open connections get `drain_sec` to finish, then `restarting`. The Go client connects again and loses nothing. With two gateways nobody notices |
 | A worker crashes | It restarts within a few seconds. The Go client connects again and sends the audio that has no final text yet |
 
 Spoken text is never written to the log.
@@ -177,6 +192,9 @@ Spoken text is never written to the log.
 
 Check the connection to vLLM at http://localhost:9000/health.
 Tests: `pip install pytest`, `python -m pytest tests`, and `go test -race ./...` in `go-client`.
+They include random conversations and random connection failures. In both, every word is a number in
+the audio, so the tests see each word that gets lost, repeated or cut. For a longer run:
+`CONVERSATIONS=50000 python -m pytest tests` and `CHAOS=20000 go test -run Chaos .`
 `requirements.lock` has the exact versions that were tested.
 
 Includes the Silero VAD model (MIT licence, see `gateway/silero_vad.LICENSE`).

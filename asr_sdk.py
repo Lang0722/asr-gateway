@@ -86,9 +86,11 @@ class SpeechToText:
                 done = done or event["type"] == "done" or event.get("fatal", False)
                 if event["type"] in ("final", "polished"):
                     self.sentences[event["sentence"]] = event["text"]
-                callback = getattr(self, "on_" + event["type"], None)
-                if callback:
-                    callback(event)
+                # A final in mid-speech also holds the live text of the next sentence.
+                for e in filter(None, (event, event.get("next"))):
+                    callback = getattr(self, "on_" + e["type"], None)
+                    if callback:
+                        callback(e)
         except ConnectionClosed:
             pass
         if not done:

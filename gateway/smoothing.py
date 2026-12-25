@@ -7,7 +7,7 @@ Two levels:
 import re
 
 from .asr_client import http_session
-from .live_text import COMMAS, STOPS, key, tokens
+from .words import COMMAS, STOPS, key, tokens
 
 _P = rf"[{COMMAS}.\u3002\u2026\s]"                        # Commas, stops and spaces
 _START = rf"(?:(?<=^)|(?<=[{COMMAS}{STOPS}\s]))"         # Where a clause can begin
