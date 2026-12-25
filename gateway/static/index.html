@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Speech to text</title>
+<style>
+  :root { color-scheme: light dark; --ink:#1c1f23; --soft:#6a717b; --line:#d6dade; --bg:#fbfbfa; --go:#0b6b57; --stop:#a8321f; }
+  @media (prefers-color-scheme: dark) { :root { --ink:#eceeef; --soft:#9aa2ab; --line:#353b42; --bg:#15181b; --go:#3fb596; --stop:#ee7d68; } }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:44rem; margin:0 auto; padding:1.5rem 1rem 4rem; }
+  h1 { font-size:1.25rem; margin:0 0 1rem; }
+  form { display:grid; gap:.75rem; grid-template-columns:1fr 2fr; }
+  label { font-size:.875rem; color:var(--soft); display:block; }
+  input[type=text], select { font:inherit; width:100%; box-sizing:border-box; padding:.5rem; border:1px solid var(--line); border-radius:6px; background:transparent; color:var(--ink); }
+  select option { color:#1c1f23; background:#fff; }
+  .checks { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:.5rem 1.25rem; }
+  .checks label { color:var(--ink); }
+  .bar { display:flex; align-items:center; gap:1rem; margin:1.25rem 0; }
+  button { font:inherit; font-weight:600; padding:.6rem 1.4rem; border:0; border-radius:6px; background:var(--go); color:var(--bg); cursor:pointer; }
+  button.on { background:var(--stop); }
+  button:disabled { opacity:.5; }
+  :focus-visible { outline:2px solid var(--go); outline-offset:2px; }
+  #status { color:var(--soft); font-size:.9rem; }
+  #status.bad { color:var(--stop); }
+  #out { border-top:1px solid var(--line); padding-top:1rem; font-size:1.125rem; }
+  #out p { margin:0 0 .6rem; overflow-wrap:anywhere; }
+  .draft { color:var(--soft); }
+  @media (max-width:480px) { form { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Speech to text</h1>
+  <form id="form" onsubmit="return false">
+    <label>Language
+      <select id="language">
+        <option value="auto">Detect</option><option value="zh">Chinese</option>
+        <option value="en">English</option><option value="yue">Cantonese</option>
+        <option value="ja">Japanese</option><option value="ko">Korean</option>
+        <option value="de">German</option><option value="fr">French</option><option value="es">Spanish</option>
+      </select></label>
+    <label>Hotwords, separated by commas <input type="text" id="hotwords" placeholder="vLLM, HBM"></label>
+    <div class="checks">
+      <label><input type="checkbox" id="punctuation" checked> Punctuation</label>
+      <label><input type="checkbox" id="smoothing" checked> Smoothing</label>
+      <label><input type="checkbox" id="number_format"> Number format</label>
+    </div>
+    <label>Access token, if set <input type="text" id="token" autocomplete="off"></label>
+  </form>
+  <div class="bar"><button id="go">Start</button><span id="status" role="status"></span></div>
+  <div id="out" aria-live="off"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let run = null;
+
+const worklet = `
+class Pcm extends AudioWorkletProcessor {
+  constructor() { super(); this.step = sampleRate / 16000; this.pos = 0; this.sum = 0; this.n = 0; this.buf = []; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (const v of ch) {
+      this.sum += v; this.n++; this.pos++;
+      if (this.pos >= this.step) {
+        this.pos -= this.step;
+        this.buf.push(Math.max(-1, Math.min(1, this.sum / this.n)) * 32767);
+        this.sum = 0; this.n = 0;
+      }
+    }
+    if (this.buf.length >= 1600) { const a = Int16Array.from(this.buf); this.port.postMessage(a.buffer, [a.buffer]); this.buf = []; }
+    return true;
+  }
+}
+registerProcessor('pcm', Pcm);`;
+
+function status(text, bad) { $('status').textContent = text; $('status').className = bad ? 'bad' : ''; }
+
+function line(r, n) {
+  if (!r.lines[n]) { r.lines[n] = document.createElement('p'); $('out').append(r.lines[n]); }
+  return r.lines[n];
+}
+
+function show(r, e) {
+  if (e.type === 'partial') {
+    const p = line(r, e.sentence), d = document.createElement('span');
+    d.className = 'draft'; d.textContent = e.draft;
+    p.replaceChildren(e.stable, d);
+  } else if (e.type === 'final' || e.type === 'polished') {
+    const p = line(r, e.sentence); p.textContent = e.text; p.title = 'Original: ' + e.raw_text;
+    if (!e.text) p.remove();
+  } else if (e.type === 'error') { r.failed = true; status(e.message, true); }
+  else if (e.type === 'done') { r.done = true; if (!r.failed) status('Finished'); }
+}
+
+function release(r) {
+  if (r.stream) r.stream.getTracks().forEach(t => t.stop());
+  if (r.ctx && r.ctx.state !== 'closed') r.ctx.close();
+}
+
+function reset(r) { release(r); if (run === r) run = null; $('go').textContent = 'Start'; $('go').className = ''; $('go').disabled = false; }
+
+async function start() {
+  const r = run = { lines: {} };
+  $('go').disabled = true; $('out').replaceChildren(); status('Connecting');
+  try {
+    if (!navigator.mediaDevices) throw new Error('The browser blocks the microphone here. Open this page through localhost or https.');
+    r.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    try {                       // Let the browser convert to 16 kHz where it can
+      r.ctx = new AudioContext({ sampleRate: 16000 });
+      r.source = r.ctx.createMediaStreamSource(r.stream);
+    } catch (e) {               // Older Firefox: the worklet converts instead
+      if (r.ctx) r.ctx.close();
+      r.ctx = new AudioContext();
+      r.source = r.ctx.createMediaStreamSource(r.stream);
+    }
+    await r.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet], { type: 'text/javascript' })));
+    r.ws = new WebSocket(location.origin.replace(/^http/, 'ws') + '/ws');
+    r.ws.onopen = () => {
+      r.opened = true;
+      const m = { type: 'start', language: $('language').value, token: $('token').value,
+        hotwords: $('hotwords').value.split(/[,\uff0c\u3001]/).map(s => s.trim()).filter(Boolean) };
+      for (const k of ['punctuation', 'smoothing', 'number_format']) m[k] = $(k).checked;
+      r.ws.send(JSON.stringify(m));
+    };
+    r.ws.onmessage = m => {
+      const e = JSON.parse(m.data);
+      if (e.type !== 'ready') return show(r, e);
+      const node = new AudioWorkletNode(r.ctx, 'pcm');
+      node.port.onmessage = a => { if (r.ws.readyState === 1 && !r.stopping) r.ws.send(a.data); };
+      r.source.connect(node);
+      r.ctx.resume();
+      $('go').disabled = false; $('go').textContent = 'Stop'; $('go').className = 'on'; status('Listening');
+    };
+    r.ws.onclose = () => { if (!r.done && !r.failed) status(r.opened ? 'The connection to the gateway was lost' : 'The gateway is busy or not running. Try again in a moment.', true); reset(r); };
+  } catch (e) { status(e.message, true); reset(r); }
+}
+
+$('go').onclick = () => {
+  if (!run) return start();
+  run.stopping = true; $('go').disabled = true; status('Finishing');
+  release(run);
+  run.ws.send(JSON.stringify({ type: 'stop' }));
+};
+</script>
+</body>
+</html>

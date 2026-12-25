@@ -1,0 +1,52 @@
+# Settings for the ASR gateway. Restart the gateway after changing this file.
+
+server:
+  host: 127.0.0.1        # Use 0.0.0.0 to accept other computers (then set access_token)
+  port: 9000
+  access_token: ""       # If set, clients must send it. Better: set ASR_ACCESS_TOKEN instead
+  workers: 4             # Processes. Use about one per CPU core
+  web_page: true         # The microphone test page. Turn off in production
+  drain_sec: 30          # On shutdown, let open sessions continue this long
+
+limits:                  # For each worker, so the total is workers x limit
+  max_connections: 100   # More are refused with 503, and the Go client tries again
+  idle_timeout_sec: 60   # Close when no audio arrives. Send silence to stay connected
+  max_session_min: 240
+
+asr:                     # Your existing vLLM server
+  base_url: http://localhost:8000/v1
+  model: Qwen/Qwen3-ASR-1.7B     # Must match the name shown by  GET /v1/models
+  api_key: EMPTY
+  timeout_sec: 15
+  max_parallel_final: 32 # Final requests at once, for each worker
+
+vad:                     # Finds speech and pauses
+  threshold: 0.5         # Raise to 0.6-0.7 if background noise triggers it
+  min_speech_ms: 100     # Shorter sounds are ignored
+  pause_ms: 400          # After this pause, everything said so far is read again (second pass)
+  max_sentence_sec: 15   # After this, the next short pause ends the sentence
+
+live:                    # Draft text shown while the person is still speaking
+  interval_ms: 500       # How often the draft refreshes
+  min_audio_ms: 600      # Wait for this much speech before the first draft
+  max_parallel: 16       # Draft requests at once, for each worker. Lower it if the GPU is full
+
+defaults:                # Each client can override these when it connects
+  language: auto         # zh, en, ja ... Setting it is more reliable than auto
+  end_silence_ms: 1500   # This pause makes the text final. Shorter pauses keep the context,
+                         # which the model needs. With push-to-talk, use 10000 and send stop
+  punctuation: true      # false removes the punctuation the model writes
+  smoothing: true        # Remove fillers, stutters and repeats
+  number_format: false   # "twenty five dollars" -> "$25" (needs language zh or en)
+  hotwords: []           # Names and terms, for example [vLLM, HBM, TSV]
+
+# Optional: a text LLM for real semantic smoothing (false starts, self-corrections).
+# Any OpenAI-compatible chat server works, such as a second vLLM.
+# Leave base_url empty to use the built-in rules only.
+smoothing_llm:
+  base_url: ""           # for example http://localhost:8001/v1
+  model: ""              # for example Qwen/Qwen3-4B
+  api_key: EMPTY
+  timeout_sec: 5
+  max_parallel: 16       # For each worker. Busier than this: polishing is skipped
+  disable_thinking: true # Needed for Qwen3 chat models. Set false if the server rejects it
