@@ -25,7 +25,7 @@
   #status { color:var(--soft); font-size:.9rem; }
   #status.bad { color:var(--stop); }
   #out { border-top:1px solid var(--line); padding-top:1rem; font-size:1.125rem; }
-  #out p { margin:0 0 .6rem; overflow-wrap:anywhere; }
+  #out { overflow-wrap:anywhere; }
   .draft { color:var(--soft); }
   @media (max-width:480px) { form { grid-template-columns:1fr; } }
 </style>
@@ -79,7 +79,7 @@ registerProcessor('pcm', Pcm);`;
 function status(text, bad) { $('status').textContent = text; $('status').className = bad ? 'bad' : ''; }
 
 function line(r, n) {
-  if (!r.lines[n]) { r.lines[n] = document.createElement('p'); $('out').append(r.lines[n]); }
+  if (!r.lines[n]) { r.lines[n] = document.createElement('span'); $('out').append(r.lines[n], ' '); }
   return r.lines[n];
 }
 

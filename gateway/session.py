@@ -3,8 +3,10 @@
 How a sentence is read:
   live     while the person speaks, everything said so far is sent again and again
   pause    after a short pause, the complete audio so far is read (the second pass)
-  end      after a long pause or stop, that result becomes final. If more was said
-           since then, the complete audio is read once more first
+  stop     that result becomes final. If more was said since then, the complete audio
+           is read once more first
+  split    long speech is split where the model itself ends a sentence, so the
+           audio stays short and no sentence is broken
 """
 import asyncio
 import logging
@@ -14,7 +16,7 @@ import numpy as np
 
 from . import metrics
 from .asr_client import ASRError
-from .live_text import LiveText
+from .live_text import LiveText, end_of_sentence
 from .number_format import format_numbers, strip_punctuation
 from .smoothing import smooth
 from .vad import FRAME, FRAME_MS, RATE, SentenceSplitter
@@ -30,6 +32,7 @@ class Sentence:
         self.newest_size = 0         # Samples it was made from. The same size means the same audio
         self.requested = 0           # Samples of the newest live request
         self.pause_task, self.pause_size = None, 0
+        self.tested = set()          # Places to split that were already checked
 
 
 class Session:
@@ -39,7 +42,9 @@ class Session:
         self.asr, self.opt, self.live = asr, options, live
         self.live_slots, self.final_slots = live_slots, final_slots
         self.send, self.polish = send, polish
-        self.splitter = SentenceSplitter(**{**vad, "end_silence_ms": options["end_silence_ms"]})
+        vad = dict(vad)
+        self.split_after = vad.pop("split_after_sec") * RATE
+        self.splitter = SentenceSplitter(**vad, end_silence_ms=options["end_silence_ms"])
         self.count = 0
         self.now = None              # The open sentence
         self.live_task, self.last_live = None, 0.0
@@ -114,15 +119,15 @@ class Session:
         if not now or size * 1000 < self.live["min_audio_ms"] * RATE:
             return
         # After the last word this size stays the same, so silence costs no GPU time.
-        if size in (now.requested, now.newest_size, now.pause_size):
-            return
-        if self._running(now):
+        nothing_new = size in (now.requested, now.newest_size, now.pause_size)
+        place = self._place_to_split(now) if size > self.split_after else None
+        if (nothing_new and not place) or self._running(now):
             return                            # One request at a time for each person
         # Long sentences take longer to read, so refresh them a little less often.
         wait = self.live["interval_ms"] / 1000 * max(1, size / RATE / 10)
         if self.asr.paused or time.monotonic() - self.last_live < wait:
             return
-        self.live_task = self._run(self._refresh_live(now))
+        self.live_task = self._run(self._try_split(now, place) if place else self._refresh_live(now))
 
     def _size(self):
         s = self.splitter
@@ -152,6 +157,40 @@ class Session:
             await self.send({"type": "partial", "sentence": now.number, "text": stable + draft,
                              "stable": stable, "draft": draft, "settled": False})
 
+    # ---- splitting long speech ---------------------------------------------
+
+    def _place_to_split(self, now):
+        """The newest pause that was not checked yet and has at least 1 s of known text after it."""
+        known = now.newest_size // FRAME - RATE // FRAME
+        return next((frame for frame, _ in reversed(self.splitter.cuts)
+                     if frame <= known and frame not in now.tested), None)
+
+    async def _try_split(self, now, place):
+        now.tested.add(place)
+        audio = np.concatenate(self.splitter.frames[:place])
+        self.last_live = time.monotonic()
+        try:
+            async with self.final_slots:
+                beginning = await self._ask(audio, final=True)
+        except ASRError as e:
+            log.warning("splitting: %s", e)
+            return
+        halves = end_of_sentence(now.newest, beginning)
+        if not halves or now is not self.now:
+            return
+        info = self.splitter.cut(place)
+        now.newest, now.newest_size = halves[0].strip(), len(info["audio"])
+        self.count += 1
+        rest = self.now = Sentence(self.count)
+        rest.newest = halves[1]
+        stable, draft = rest.live_text.update(self._style(rest.newest))
+        # Sent right after the final, so no word disappears from the screen.
+        info["then"] = [{"type": "speech_start", "sentence": rest.number},
+                        {"type": "partial", "sentence": rest.number, "text": stable + draft,
+                         "stable": stable, "draft": draft, "settled": False}]
+        info.update(sentence=now, wait_for=[], ended=time.monotonic())
+        await self.finished.put(info)
+
     # ---- second pass -------------------------------------------------------
 
     async def _read_all(self, now, audio, wait_for):
@@ -167,8 +206,8 @@ class Session:
     async def _read_at_pause(self, now, audio, wait_for):
         if wait_for:
             await asyncio.wait(wait_for)
-        if now.pause_size != len(audio):
-            return                            # There was a newer pause while we waited
+        if now is not self.now or now.pause_size != len(audio):
+            return                            # Something newer happened while we waited
         try:
             text = await self._read_all(now, audio, ())
         except ASRError as e:                 # The final will try again
@@ -201,6 +240,8 @@ class Session:
                 log.exception("sentence %s failed", now.number)
                 await self._warn(now, "internal", "This sentence could not be processed completely")
             await self._send_final(info, now.newest, source)
+            for event in info.get("then", ()):
+                await self.send(event)
 
     async def _warn(self, now, code, message):
         await self.send({"type": "error", "code": code, "sentence": now.number, "message": message})

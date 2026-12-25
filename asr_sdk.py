@@ -11,6 +11,7 @@ Leaving the `with` block waits for the last sentence. Callbacks run in a
 background thread. This file can be copied into another project on its own.
 """
 import json
+import re
 import threading
 import time
 import wave
@@ -19,6 +20,14 @@ from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect
 
 RATE = 16000
+
+
+def join(a, b):
+    """Adds a sentence. Chinese and Japanese text needs no space in between."""
+    wide = r"[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]"
+    if not a or not b or re.search(rf"(\s|{wide})$", a) or re.match(rf"\s|{wide}", b):
+        return a + b
+    return a + " " + b
 
 
 class SpeechToText:
@@ -35,8 +44,11 @@ class SpeechToText:
 
     @property
     def text(self):
-        """Everything finished so far."""
-        return "\n".join(self.sentences[n] for n in sorted(self.sentences) if self.sentences[n])
+        """Everything finished so far, as one text."""
+        text = ""
+        for n in sorted(self.sentences):
+            text = join(text, self.sentences[n])
+        return text
 
     def start(self):
         self._connection = connect(self.url, max_size=None, proxy=None)

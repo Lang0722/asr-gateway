@@ -1,5 +1,5 @@
-// loadtest opens many streams that all speak at once and reports what users
-// would notice. Run it against your own GPU before going live:
+// loadtest lets many people dictate at the same time and reports what they would
+// notice. Run it against your own GPU before going live:
 //
 //	go run ./cmd/loadtest -wav speech.wav -n 200
 package main
@@ -19,18 +19,19 @@ import (
 )
 
 type result struct {
-	finals, partials, drafts, warnings int
-	outOfOrder                         bool
-	finalDelay, settled, gap, late     []time.Duration
-	err                                error
+	text      string
+	first     time.Duration   // From the start until the first live text
+	gaps      []time.Duration // Between live updates
+	afterStop time.Duration   // From releasing the button until the whole text
+	err       error
 }
 
 func main() {
 	url := flag.String("url", "ws://127.0.0.1:9000/ws", "gateway address")
 	path := flag.String("wav", "speech.wav", "16 kHz mono 16-bit WAV file with speech")
-	n := flag.Int("n", 50, "number of streams")
-	ramp := flag.Duration("ramp", 10*time.Second, "time over which the streams start")
-	loops := flag.Int("loops", 1, "times each stream plays the file")
+	n := flag.Int("n", 50, "number of people")
+	ramp := flag.Duration("ramp", 10*time.Second, "time over which they start")
+	loops := flag.Int("loops", 1, "times each person says the file")
 	token := flag.String("token", "", "access token")
 	flag.Parse()
 
@@ -46,120 +47,71 @@ func main() {
 		go func() {
 			defer wg.Done()
 			time.Sleep(time.Duration(i) * *ramp / time.Duration(*n))
-			results[i] = run(*url, *token, pcm, *loops)
+			results[i] = dictate(*url, *token, pcm, *loops)
 		}()
 	}
 	wg.Wait()
 
-	var total result
-	failed, disordered := map[string]int{}, 0
-	fewest, most := -1, 0
+	var first, gaps, after []time.Duration
+	failed, empty := map[string]int{}, 0
 	for _, r := range results {
 		if r.err != nil {
 			failed[r.err.Error()]++
 			continue
 		}
-		if r.outOfOrder {
-			disordered++
+		if r.text == "" {
+			empty++
 		}
-		if fewest < 0 || r.finals < fewest {
-			fewest = r.finals
-		}
-		most = max(most, r.finals)
-		total.finals += r.finals
-		total.partials += r.partials
-		total.drafts += r.drafts
-		total.warnings += r.warnings
-		total.finalDelay = append(total.finalDelay, r.finalDelay...)
-		total.settled = append(total.settled, r.settled...)
-		total.gap = append(total.gap, r.gap...)
-		total.late = append(total.late, r.late...)
+		first, gaps, after = append(first, r.first), append(gaps, r.gaps...), append(after, r.afterStop)
 	}
-	fmt.Printf("streams %d, took %v\n", *n, time.Since(begin).Round(time.Second))
-	fmt.Printf("sentences %d (%d-%d per stream), out of order %d, second pass failed %d, warnings %d\n",
-		total.finals, fewest, most, disordered, total.drafts, total.warnings)
-	fmt.Printf("complete text after last word %s\n", percentiles(total.settled))
-	fmt.Printf("final text after last word    %s\n", percentiles(total.finalDelay))
-	fmt.Printf("time between live updates     %s\n", percentiles(total.gap))
-	fmt.Printf("audio accepted late by        %s\n", percentiles(total.late))
-	bad := 0
+	fmt.Printf("%d people, took %v, without any text: %d\n", *n, time.Since(begin).Round(time.Second), empty)
+	fmt.Printf("first live text after start  %s\n", percentiles(first))
+	fmt.Printf("time between live updates    %s\n", percentiles(gaps))
+	fmt.Printf("whole text after stop        %s\n", percentiles(after))
 	for reason, count := range failed {
-		bad += count
 		fmt.Printf("FAILED %d: %s\n", count, reason)
 	}
-	if bad > 0 {
+	if len(failed) > 0 {
 		os.Exit(1)
 	}
 }
 
-func run(url, token string, pcm []byte, loops int) (r result) {
-	dialCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	s, err := asr.DialRetry(dialCtx, url, asr.Options{Token: token})
-	if err != nil {
-		r.err = err
-		return
-	}
-	defer s.Close()
-
-	ctx, stop := context.WithTimeout(context.Background(), 10*time.Minute+time.Duration(loops)*time.Duration(len(pcm)/32)*time.Millisecond)
-	defer stop()
+func dictate(url, token string, pcm []byte, loops int) (r result) {
 	begin := time.Now()
-	const block = 3200 // 100 ms
-	lateness := make(chan []time.Duration, 1)
+	rec := asr.Start(url, asr.Options{Token: token})
+	defer rec.Cancel()
+	watched := make(chan struct{})
 	go func() {
-		var late []time.Duration
-		defer func() { lateness <- late }()
-		sent := 0
-		for range loops {
-			for i := 0; i < len(pcm); i += block {
-				sent++
-				due := begin.Add(time.Duration(sent) * 100 * time.Millisecond)
-				time.Sleep(time.Until(due))
-				if s.SendAudio(ctx, pcm[i:min(i+block, len(pcm))]) != nil {
-					return
+		defer close(watched)
+		last := begin
+		for u := range rec.Updates() {
+			if u.Live != "" {
+				if r.first == 0 {
+					r.first = time.Since(begin)
+				} else {
+					r.gaps = append(r.gaps, time.Since(last))
 				}
-				late = append(late, time.Since(due))
+				last = time.Now()
 			}
 		}
-		s.Finish(ctx)
 	}()
-
-	last := 0
-	var lastPartial asr.Event
-	var lastAt, settledAt time.Time
-	for e := range s.Events() {
-		switch e.Type {
-		case asr.Partial:
-			r.partials++
-			if lastPartial.Sentence == e.Sentence {
-				r.gap = append(r.gap, time.Since(lastAt))
+	const block = 3200 // 100 ms
+	sent := 0
+	for range loops {
+		for i := 0; i < len(pcm); i += block {
+			sent++
+			time.Sleep(time.Until(begin.Add(time.Duration(sent) * 100 * time.Millisecond)))
+			if _, r.err = rec.Write(pcm[i:min(i+block, len(pcm))]); r.err != nil {
+				return
 			}
-			lastPartial, lastAt = e, time.Now()
-			if e.Settled {
-				settledAt = lastAt
-			}
-		case asr.Final:
-			r.finals++
-			if e.Source == "live" {
-				r.drafts++
-			}
-			if e.Sentence != last+1 {
-				r.outOfOrder = true
-			}
-			last = e.Sentence
-			// EndMS includes 200 ms of silence after the last word.
-			lastWord := begin.Add(time.Duration(e.EndMS-200) * time.Millisecond)
-			r.finalDelay = append(r.finalDelay, time.Since(lastWord))
-			if settledAt.After(lastWord) {
-				r.settled = append(r.settled, settledAt.Sub(lastWord))
-			}
-		case asr.Warning:
-			r.warnings++
 		}
 	}
-	r.err = s.Err()
-	r.late = <-lateness
+	released := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	r.text, r.err = rec.Stop(ctx)
+	r.afterStop = time.Since(released)
+	<-watched
 	return
 }
 
