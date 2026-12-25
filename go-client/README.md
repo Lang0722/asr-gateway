@@ -1,8 +1,5 @@
 # Go client
 
-The repository is private, so tell Go to fetch it directly from GitHub:
-
-    go env -w GOPRIVATE=github.com/Lang0722/*
     go get github.com/Lang0722/asr-gateway/go-client
 
 Then import it:
